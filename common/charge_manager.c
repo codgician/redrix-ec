@@ -106,6 +106,12 @@ static int save_log[CHARGE_PORT_COUNT];
 #define CM_MUTEX_LOCK(m)
 #define CM_MUTEX_UNLOCK(m)
 
+/*
+ * Keeps the charger's input limit and charge_current in step when a PD task
+ * forces a ceiling while the hook task is in charge_manager_refresh().
+ */
+static K_MUTEX_DEFINE(charge_limit_mutex);
+
 /* Store current state of port enable / charge current. */
 /* During charge_manager_refresh, the following data is considered stale. Make
  * sure any read/writes are protected with cm_refresh mutex */
@@ -946,6 +952,8 @@ static void charge_manager_refresh(void)
 	if (override_port >= 0 && override_port != new_port)
 		override_port = OVERRIDE_OFF;
 
+	mutex_lock(&charge_limit_mutex);
+
 	if (new_supplier == CHARGE_SUPPLIER_NONE) {
 #ifdef CONFIG_CHARGER_DEFAULT_CURRENT_LIMIT
 		new_charge_current = CONFIG_CHARGER_DEFAULT_CURRENT_LIMIT;
@@ -1045,6 +1053,8 @@ static void charge_manager_refresh(void)
 	charge_voltage = new_charge_voltage;
 	charge_supplier = new_supplier;
 	charge_port = new_port;
+
+	mutex_unlock(&charge_limit_mutex);
 
 #ifdef CONFIG_USB_PD_LOGGING
 	/*
@@ -1410,6 +1420,7 @@ void charge_manager_set_ceil(int port, enum ceil_requestor requestor, int ceil)
 void charge_manager_force_ceil(int port, int ceil)
 {
 	CM_MUTEX_LOCK(&cm_refresh);
+	mutex_lock(&charge_limit_mutex);
 	/*
 	 * Force our input current to ceil if we're exceeding it, without
 	 * waiting for our deferred task to run.
@@ -1442,6 +1453,7 @@ void charge_manager_force_ceil(int port, int ceil)
 		 */
 		charge_manager_set_ceil(port, CEIL_REQUESTOR_PD, ceil);
 	}
+	mutex_unlock(&charge_limit_mutex);
 	CM_MUTEX_UNLOCK(&cm_refresh);
 }
 
