@@ -9,6 +9,7 @@
 #include "charge_manager.h"
 #include "common.h"
 #include "ec_commands.h"
+#include "task.h"
 #include "test_util.h"
 #include "timer.h"
 #include "usb_charge.h"
@@ -49,12 +50,20 @@ static unsigned int active_charge_port = CHARGE_PORT_NONE;
 static unsigned int charge_port_to_reject = CHARGE_PORT_NONE;
 static int new_power_request[CONFIG_USB_PD_PORT_MAX_COUNT];
 static enum pd_power_role power_role[CONFIG_USB_PD_PORT_MAX_COUNT];
+static bool pause_in_set_charge_limit;
 
 /* Callback functions called by CM on state change */
 __override void board_set_charge_limit(int port, int supplier, int charge_ma,
 				       int max_ma, int charge_mv)
 {
 	active_charge_limit = charge_ma;
+
+	/* Let the test task run before the caller records the new limit. */
+	if (pause_in_set_charge_limit) {
+		pause_in_set_charge_limit = false;
+		task_wake(TASK_ID_TEST_RUNNER);
+		crec_msleep(1);
+	}
 }
 
 __override uint8_t board_get_usb_pd_port_count(void)
@@ -360,6 +369,66 @@ static int test_charge_ceil(void)
 	wait_for_charge_manager_refresh();
 	TEST_ASSERT(active_charge_port == 1);
 	TEST_ASSERT(active_charge_limit == 500);
+
+	return EC_SUCCESS;
+}
+
+static int test_force_ceil_during_refresh(void)
+{
+	struct charge_port_info charge;
+
+	/* Charge from a 5V supplier on port 0, as before a PD contract. */
+	initialize_charge_table(0, 5000, CHARGE_CEIL_NONE);
+	charge.current = 3000;
+	charge.voltage = 5000;
+	charge_manager_update_charge(CHARGE_SUPPLIER_TEST2, 0, &charge);
+	wait_for_charge_manager_refresh();
+	TEST_ASSERT(active_charge_port == 0);
+	TEST_ASSERT(active_charge_limit == 3000);
+
+	/* Force a ceiling right after the refresh programs the PD limit. */
+	pause_in_set_charge_limit = true;
+	charge.voltage = 20000;
+	charge_manager_update_charge(CHARGE_SUPPLIER_TEST1, 0, &charge);
+	task_wait_event(-1);
+	TEST_ASSERT(!pause_in_set_charge_limit);
+	charge_manager_force_ceil(0, 500);
+	wait_for_charge_manager_refresh();
+	TEST_ASSERT(active_charge_limit == 500);
+
+	/* Raising the ceiling once the source is ready restores the limit. */
+	charge_manager_set_ceil(0, CEIL_REQUESTOR_PD, 3000);
+	wait_for_charge_manager_refresh();
+	TEST_ASSERT(active_charge_limit == 3000);
+
+	return EC_SUCCESS;
+}
+
+static int test_raise_ceil_during_port_switch(void)
+{
+	struct charge_port_info charge;
+
+	/* Charge from port 0, while port 1 is at a low ceiling. */
+	initialize_charge_table(0, 5000, CHARGE_CEIL_NONE);
+	charge.current = 3000;
+	charge.voltage = 5000;
+	charge_manager_update_charge(CHARGE_SUPPLIER_TEST2, 0, &charge);
+	charge_manager_set_ceil(1, CEIL_REQUESTOR_PD, 500);
+	wait_for_charge_manager_refresh();
+	TEST_ASSERT(active_charge_port == 0);
+	TEST_ASSERT(active_charge_limit == 3000);
+
+	/* Raise the ceiling of port 1 while the refresh switches to it. */
+	pause_in_set_charge_limit = true;
+	charge.voltage = 20000;
+	charge_manager_update_charge(CHARGE_SUPPLIER_TEST1, 1, &charge);
+	task_wait_event(-1);
+	TEST_ASSERT(!pause_in_set_charge_limit);
+	TEST_ASSERT(active_charge_limit == 500);
+	charge_manager_set_ceil(1, CEIL_REQUESTOR_PD, 3000);
+	wait_for_charge_manager_refresh();
+	TEST_ASSERT(active_charge_port == 1);
+	TEST_ASSERT(active_charge_limit == 3000);
 
 	return EC_SUCCESS;
 }
@@ -906,6 +975,8 @@ void run_test(int argc, const char **argv)
 	RUN_TEST(test_safe_mode);
 	RUN_TEST(test_priority);
 	RUN_TEST(test_charge_ceil);
+	RUN_TEST(test_force_ceil_during_refresh);
+	RUN_TEST(test_raise_ceil_during_port_switch);
 	RUN_TEST(test_new_power_request);
 	RUN_TEST(test_override);
 	RUN_TEST(test_dual_role);
